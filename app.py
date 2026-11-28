@@ -8,8 +8,8 @@ import core
 st.set_page_config(page_title="FedGuard", page_icon="🛡️", layout="wide")
 
 # Isi identitasmu di sini; kosongkan bila tidak ingin ditampilkan
-NAMA = ""
-NIM = ""
+NAMA = "Yeremias Jati Ola"
+NIM = "22220020"
 
 TEAL, RED, BLUE, AMBER, GRAY = "#14B8A6", "#F43F5E", "#38BDF8", "#F59E0B", "#64748B"
 
