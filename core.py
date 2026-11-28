@@ -1,11 +1,7 @@
-"""Logika FedShield: data sintetis, fitur URL, dan federated learning.
+"""Logika FedGuard: data pemain sintetis dan federated learning anti-cheat.
 
 Agregasi model memakai fungsi bawaan Flower (flwr).
-Aplikasi ini tidak pernah membuka atau mengunduh URL yang dianalisis.
 """
-import ipaddress
-from urllib.parse import urlsplit
-
 import numpy as np
 from flwr.server.strategy.aggregate import (
     aggregate,
@@ -14,125 +10,74 @@ from flwr.server.strategy.aggregate import (
     aggregate_trimmed_avg,
 )
 
-FEATURES = [
-    "Panjang URL", "Jumlah titik di host", "Tanda hubung di host",
-    "Porsi angka di host", "Host berupa alamat IP", "Ada '@' di alamat",
-    "Tanpa HTTPS", "Jumlah subdomain", "Kata mencurigakan", "TLD berisiko",
-    "Kedalaman path", "Punycode (xn--)", "Pemendek URL", "Jumlah parameter",
-]
-KEYWORDS = ("login", "verify", "verifikasi", "secure", "update", "account",
-            "akun", "hadiah", "bonus", "konfirmasi", "password")
-RISKY_TLDS = ("top", "xyz", "click", "tk", "zip")
-SHORTENERS = ("bit.ly", "tinyurl.com", "s.id", "t.co")
-SECOND_LEVEL = ("co", "ac", "go", "or", "web", "sch")
+# (nama, nilai acuan pemain biasa, rentang skala, minimum, maksimum, desimal)
+STATS = (
+    ("Akurasi tembakan (%)", 22, 12, 0, 100, 0),
+    ("Rasio headshot (%)", 18, 12, 0, 100, 0),
+    ("Waktu reaksi (ms)", 260, 70, 20, 600, 0),
+    ("Kecepatan snap bidikan (derajat/detik)", 250, 150, 0, 1500, 0),
+    ("Rasio kill/death", 1.1, 0.8, 0, 15, 1),
+    ("Kill menembus dinding (%)", 4, 5, 0, 100, 0),
+    ("Membidik musuh tak terlihat (%)", 8, 7, 0, 100, 0),
+    ("Kecepatan gerak (x normal)", 1.0, 0.12, 0.5, 3.0, 2),
+    ("Konsistensi kontrol recoil (%)", 50, 18, 0, 100, 0),
+    ("Laporan pemain lain per match", 0.4, 0.8, 0, 10, 1),
+)
+FEATURES = [s[0] for s in STATS]
 
 AGGREGATORS = ("FedAvg", "Median", "Trimmed Mean", "Krum")
 ATTACKS = ("Tidak ada", "Label flipping", "Sign flipping", "Gaussian noise")
 
 
-# ---------------------------------------------------------------- fitur URL
-def extract_features(url: str) -> np.ndarray:
-    """Ubah teks URL menjadi vektor fitur berskala 0..1."""
-    url = url.strip()
-    if "://" not in url:
-        url = "https://" + url
-    parts = urlsplit(url)  # ValueError bila format rusak
-    host = (parts.hostname or "").rstrip(".")
-    if not host:
-        raise ValueError("URL tidak memiliki nama host")
-
-    try:
-        ipaddress.ip_address(host)
-        is_ip = True
-    except ValueError:
-        is_ip = False
-
-    labels = host.split(".")
-    if labels[0] == "www":
-        labels = labels[1:]
-    suffix = 2 if len(labels) > 2 and labels[-2] in SECOND_LEVEL else 1
-    subdomains = 0 if is_ip else max(len(labels) - suffix - 1, 0)
-    lower = url.lower()
-
-    def cap(value, maximum):
-        return min(value / maximum, 1.0)
-
-    return np.array([
-        cap(len(url), 100),
-        cap(host.count("."), 5),
-        cap(host.count("-"), 4),
-        sum(c.isdigit() for c in host) / len(host),
-        float(is_ip),
-        float("@" in parts.netloc),
-        float(parts.scheme.lower() != "https"),
-        cap(subdomains, 4),
-        cap(sum(k in lower for k in KEYWORDS), 3),
-        float(not is_ip and labels[-1] in RISKY_TLDS),
-        cap(len([p for p in parts.path.split("/") if p]), 5),
-        float("xn--" in host),
-        float(host in SHORTENERS),
-        cap(len([q for q in parts.query.split("&") if q]), 5),
-    ])
+# ---------------------------------------------------------------- fitur
+def scale_features(raw) -> np.ndarray:
+    """Selisih dari pemain biasa. Skala tetap, tidak dihitung dari data klien."""
+    raw = np.asarray(raw, dtype=float)
+    if raw.shape[-1] != len(STATS) or not np.all(np.isfinite(raw)):
+        raise ValueError("Statistik pemain tidak valid")
+    reference = np.array([s[1] for s in STATS], dtype=float)
+    spread = np.array([s[2] for s in STATS], dtype=float)
+    return np.clip((raw - reference) / spread, -4, 6)
 
 
 # ------------------------------------------------------------- data sintetis
-PHISHING_TYPES = ("ip", "subdomain", "typosquat", "at", "shortener", "punycode")
-WORDS = ("toko", "bank", "kampus", "berita", "klinik", "pasar", "data",
-         "maju", "sentosa", "nusantara", "digital", "karya")
+CHEAT_TYPES = ("aimbot", "wallhack", "speedhack", "triggerbot", "no-recoil")
+NORMAL_STD = (7, 7, 45, 90, 0.45, 3, 4, 0.04, 12, 0.5)
+# nilai rata-rata statistik yang berubah akibat tiap cheat: {indeks: (mean, std)}
+PROFILES = {
+    "aimbot": {0: (55, 12), 1: (58, 14), 2: (130, 40), 3: (800, 180),
+               4: (3.5, 1.2), 9: (2.0, 1.1)},
+    "wallhack": {4: (2.6, 0.9), 5: (22, 8), 6: (38, 10), 9: (1.8, 1.0)},
+    "speedhack": {7: (1.45, 0.17), 4: (2.0, 0.8), 9: (2.2, 1.1)},
+    "triggerbot": {0: (42, 10), 2: (95, 30), 4: (2.4, 0.8), 9: (1.4, 0.9)},
+    "no-recoil": {0: (38, 9), 8: (92, 5), 4: (2.2, 0.8), 9: (1.4, 0.9)},
+}
+# pemain jago: statistiknya tinggi tetapi bukan cheater
+PRO = {0: (34, 7), 1: (32, 8), 2: (200, 30), 3: (420, 90), 4: (2.2, 0.7),
+       8: (68, 8), 9: (0.8, 0.7)}
 
 
-def _pick(rng, items):
-    return items[int(rng.integers(len(items)))]
-
-
-def _token(rng, n=6):
-    return "".join(_pick(rng, "abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(n))
-
-
-def legit_url(rng) -> str:
-    scheme = "https" if rng.random() < 0.93 else "http"
-    name = _pick(rng, WORDS) + _pick(rng, WORDS)
-    if rng.random() < 0.08:
-        name = f"{_pick(rng, WORDS)}-{_pick(rng, WORDS)}"
-    host = f"{name}.{_pick(rng, ('com', 'co.id', 'ac.id', 'org', 'id'))}"
-    if rng.random() < 0.4:
-        host = "www." + host
-    elif rng.random() < 0.2:
-        host = f"{_pick(rng, ('mail', 'portal', 'blog'))}.{host}"
-    path = "".join("/" + _pick(rng, WORDS) for _ in range(int(rng.integers(0, 4))))
-    if rng.random() < 0.08:
-        path += "/login"
-    query = f"?id={int(rng.integers(1000))}" if rng.random() < 0.15 else ""
-    return f"{scheme}://{host}{path}{query}"
-
-
-def phishing_url(rng, kind: str) -> str:
-    scheme = "http" if rng.random() < 0.55 else "https"
-    brand, key = _pick(rng, WORDS) + _pick(rng, WORDS), _pick(rng, KEYWORDS)
-    tld = _pick(rng, RISKY_TLDS) if rng.random() < 0.65 else "com"
-    evil = f"{_token(rng)}.{tld}"
-    if kind == "ip":  # rentang IP khusus dokumentasi (RFC 5737)
-        return f"{scheme}://203.0.113.{int(rng.integers(1, 255))}/{brand}/{key}"
-    if kind == "subdomain":
-        return f"{scheme}://{brand}.{key}.{_pick(rng, KEYWORDS)}.{evil}/{_token(rng)}"
-    if kind == "typosquat":
-        return f"{scheme}://{brand}-{key}-{_token(rng, 3)}.{tld}/{key}?session={_token(rng, 16)}"
-    if kind == "at":
-        return f"{scheme}://{brand}.com@{evil}/{key}"
-    if kind == "shortener":
-        return f"{scheme}://{_pick(rng, SHORTENERS)}/{_token(rng)}"
-    return f"{scheme}://xn--{brand}-{_token(rng, 3)}.{tld}/{key}"
+def player_stats(rng, profile=None):
+    mean = np.array([s[1] for s in STATS], dtype=float)
+    std = np.array(NORMAL_STD, dtype=float)
+    for index, (m, s) in (profile or {}).items():
+        mean[index], std[index] = m, s
+    low = [s[3] for s in STATS]
+    high = [s[4] for s in STATS]
+    return np.clip(rng.normal(mean, std), low, high)
 
 
 def make_dataset(rng, n, type_probs, noise=0.02):
-    """Dataset seimbang (kurang lebih) dengan sedikit label keliru."""
+    """Dataset kira-kira seimbang dengan sedikit label keliru."""
     y = (rng.random(n) < 0.5).astype(float)
-    urls = [
-        phishing_url(rng, PHISHING_TYPES[rng.choice(len(PHISHING_TYPES), p=type_probs)])
-        if label else legit_url(rng)
-        for label in y
-    ]
-    X = np.stack([extract_features(u) for u in urls])
+    rows = []
+    for label in y:
+        if label:
+            profile = PROFILES[CHEAT_TYPES[rng.choice(len(CHEAT_TYPES), p=type_probs)]]
+        else:
+            profile = PRO if rng.random() < 0.1 else None
+        rows.append(player_stats(rng, profile))
+    X = scale_features(np.stack(rows))
     flip = rng.random(n) < noise
     y[flip] = 1 - y[flip]
     return X, y
@@ -164,7 +109,7 @@ def evaluate(params, X, y):
     tp, fp = np.sum(pred & truth), np.sum(pred & ~truth)
     return {
         "Akurasi": float(np.mean(pred == truth)),
-        "Recall phishing": float(tp / max(truth.sum(), 1)),
+        "Recall cheater": float(tp / max(truth.sum(), 1)),
         "Presisi": float(tp / max(pred.sum(), 1)),
         "False positive rate": float(fp / max((~truth).sum(), 1)),
     }
@@ -201,8 +146,8 @@ def run_federation(n_clients=10, n_attackers=3, attack="Sign flipping",
         raise ValueError(f"Serangan tidak dikenal: {attack}")
 
     rng = np.random.default_rng(seed)
-    k = len(PHISHING_TYPES)
-    # non-IID: tiap organisasi melihat campuran jenis phishing yang berbeda
+    k = len(CHEAT_TYPES)
+    # non-IID: tiap server melihat campuran jenis cheat yang berbeda
     clients = [make_dataset(rng, samples, rng.dirichlet(np.full(k, 0.7)))
                for _ in range(n_clients)]
     X_test, y_test = make_dataset(rng, 2000, np.full(k, 1 / k), noise=0.0)
